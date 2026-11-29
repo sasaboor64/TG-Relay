@@ -1,0 +1,35 @@
+[Unit]
+Description=Telegram token alert relay
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=tgrelay
+Group=tgrelay
+WorkingDirectory=/opt/tg-relay
+Environment=PYTHONUNBUFFERED=1
+Environment=RELAY_ENV_FILE=/opt/tg-relay/.env
+ExecStart=/opt/tg-relay/venv/bin/python -m tg_relay run
+Restart=always
+RestartSec=10
+# Exit code 2 = bad config / not logged in: don't hammer Telegram with restarts.
+RestartPreventExitStatus=2
+StartLimitIntervalSec=0
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/opt/tg-relay/data
+MemoryMax=400M
+
+[Install]
+WantedBy=multi-user.target

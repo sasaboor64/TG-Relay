@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Convenience wrapper installed to /usr/local/bin/relayctl on the server.
+set -euo pipefail
+APP_DIR=/opt/tg-relay
+RUN=(sudo -u tgrelay env RELAY_ENV_FILE="$APP_DIR/.env" "$APP_DIR/venv/bin/python" -m tg_relay)
+cd "$APP_DIR"
+
+case "${1:-}" in
+  edit)    ${EDITOR:-nano} "$APP_DIR/.env"; chown tgrelay:tgrelay "$APP_DIR/.env"; chmod 600 "$APP_DIR/.env" ;;
+  login)   systemctl stop tg-relay 2>/dev/null || true; "${RUN[@]}" login ;;
+  check)   "${RUN[@]}" check ;;
+  start|stop|restart|status) systemctl "$1" tg-relay ;;
+  logs)    journalctl -u tg-relay -f -n "${2:-100}" ;;
+  *) echo "usage: relayctl {edit|login|check|start|stop|restart|status|logs [N]}"; exit 2 ;;
+esac

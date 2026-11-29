@@ -1,0 +1,5 @@
+Telethon==1.46.0
+httpx==0.29.0
+python-dotenv==1.2.4
+# Optional but recommended: native crypto, much faster media downloads for Telethon
+cryptg>=0.4; platform_machine == "x86_64" or platform_machine == "aarch64"
