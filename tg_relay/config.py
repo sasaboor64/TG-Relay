@@ -34,6 +34,16 @@ def _int(name: str, default: int) -> int:
         raise ConfigError(f"{name} must be an integer, got {raw!r}") from exc
 
 
+def _float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be a number, got {raw!r}") from exc
+
+
 @dataclass(frozen=True)
 class Config:
     api_id: int
@@ -47,6 +57,7 @@ class Config:
     trade_url_template: str
     trade_button_text: str
     dedup_minutes: int
+    socials_timeout: float
     admin_chat_id: int | None
     log_level: str
 
@@ -86,6 +97,7 @@ def load_config() -> Config:
         trade_url_template=template,
         trade_button_text=os.environ.get("TRADE_BUTTON_TEXT", "").strip() or "Trade on Cove",
         dedup_minutes=_int("DEDUP_MINUTES", 30),
+        socials_timeout=_float("SOCIALS_TIMEOUT", 3.0),
         admin_chat_id=int(admin_raw) if admin_raw else None,
         log_level=os.environ.get("LOG_LEVEL", "INFO").strip().upper() or "INFO",
     )

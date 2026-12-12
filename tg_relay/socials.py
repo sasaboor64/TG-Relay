@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import httpx
@@ -64,8 +65,7 @@ async def _get_json(client: httpx.AsyncClient, url: str):
     return resp.json()
 
 
-async def fetch_token_socials(client: httpx.AsyncClient, ca: str) -> dict[str, str]:
-    shrine = None
+async def _shrine_chain(client: httpx.AsyncClient, ca: str) -> dict[str, str]:
     try:
         shrine = await _get_json(client, f"https://sol.shrine.trade/metadata?mint={ca}")
         result = extract_links(shrine)
@@ -83,7 +83,10 @@ async def fetch_token_socials(client: httpx.AsyncClient, ca: str) -> dict[str, s
                 log.info("Launchpad URI unavailable for %s: %s", ca, exc)
     except Exception as exc:  # noqa: BLE001
         log.info("Shrine unavailable for %s: %s", ca, exc)
+    return {}
 
+
+async def _dexscreener(client: httpx.AsyncClient, ca: str) -> dict[str, str]:
     try:
         result = extract_dexscreener(
             await _get_json(client, f"https://api.dexscreener.com/latest/dex/tokens/{ca}"))
@@ -93,3 +96,28 @@ async def fetch_token_socials(client: httpx.AsyncClient, ca: str) -> dict[str, s
     except Exception as exc:  # noqa: BLE001
         log.info("DexScreener unavailable for %s: %s", ca, exc)
     return {}
+
+
+async def fetch_token_socials(client: httpx.AsyncClient, ca: str,
+                              timeout: float | None = None) -> dict[str, str]:
+    """Query Shrine/launchpad and DexScreener at the same time.
+
+    Shrine's answer is preferred when it has links (same priority as before), but
+    DexScreener is already in flight, so a slow or failing Shrine no longer adds
+    its delay on top. `timeout` caps the whole lookup; on expiry the alert goes
+    out without socials rather than late.
+    """
+    shrine = asyncio.ensure_future(_shrine_chain(client, ca))
+    dex = asyncio.ensure_future(_dexscreener(client, ca))
+
+    async def pick() -> dict[str, str]:
+        return (await shrine) or (await dex)
+
+    try:
+        return await asyncio.wait_for(pick(), timeout)
+    except asyncio.TimeoutError:
+        log.warning("Socials lookup for %s timed out after %.1fs; sending without", ca, timeout)
+        return {}
+    finally:
+        for task in (shrine, dex):
+            task.cancel()

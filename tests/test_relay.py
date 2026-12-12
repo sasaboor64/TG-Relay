@@ -102,7 +102,7 @@ def test_compose_trench_filters_and_builds():
 
 
 def test_compose_callers_uses_socials(monkeypatch):
-    async def fake(http, ca):
+    async def fake(http, ca, timeout=None):
         return {"Website": "https://tkn.io"}
     monkeypatch.setattr("tg_relay.relay.fetch_token_socials", fake)
     out = asyncio.run(compose(f"Call!\nCA: {CA}", [], CALLERS, cfg(), None))
@@ -155,3 +155,68 @@ def test_relay_retries_without_entities():
     asyncio.run(r.handle(msg(f"New Trending {CA}"), TRENCH, _photo))
     assert len(bot.calls) == 2 and "entities" not in bot.calls[1][1]
     assert r.stats["relayed"] == 1
+
+
+def test_socials_run_concurrently_and_prefer_shrine(monkeypatch):
+    import time as _t
+    from tg_relay import socials
+
+    async def slow_shrine(client, ca):
+        await asyncio.sleep(0.3)
+        return {"Website": "https://shrine.example"}
+
+    async def fast_dex(client, ca):
+        await asyncio.sleep(0.3)
+        return {"Website": "https://dex.example"}
+
+    monkeypatch.setattr(socials, "_shrine_chain", slow_shrine)
+    monkeypatch.setattr(socials, "_dexscreener", fast_dex)
+    t0 = _t.monotonic()
+    result = asyncio.run(socials.fetch_token_socials(None, CA, 2.0))
+    assert result == {"Website": "https://shrine.example"}
+    assert _t.monotonic() - t0 < 0.55  # ~0.3s in parallel, not 0.6s in series
+
+
+def test_socials_fall_back_to_dex_when_shrine_empty(monkeypatch):
+    from tg_relay import socials
+
+    async def empty(client, ca):
+        return {}
+
+    async def dex(client, ca):
+        return {"X/Twitter": "https://x.com/t"}
+
+    monkeypatch.setattr(socials, "_shrine_chain", empty)
+    monkeypatch.setattr(socials, "_dexscreener", dex)
+    assert asyncio.run(socials.fetch_token_socials(None, CA, 2.0)) == {"X/Twitter": "https://x.com/t"}
+
+
+def test_socials_timeout_returns_empty(monkeypatch):
+    from tg_relay import socials
+
+    async def hang(client, ca):
+        await asyncio.sleep(10)
+        return {"Website": "https://late.example"}
+
+    monkeypatch.setattr(socials, "_shrine_chain", hang)
+    monkeypatch.setattr(socials, "_dexscreener", hang)
+    assert asyncio.run(socials.fetch_token_socials(None, CA, 0.1)) == {}
+
+
+def test_handle_cancels_photo_download_when_skipped():
+    finished = []
+
+    async def download(message):
+        await asyncio.sleep(5)
+        finished.append(True)
+
+    async def run():
+        relay = Relay(cfg(socials_timeout=1), None, None)
+        msg = SimpleNamespace(message="New Trending", id=1, media=None, entities=[], photo=object(),
+                              date=None)  # no CA -> skipped after the download was queued
+        await relay.handle(msg, TRENCH, download)
+        await asyncio.sleep(0)
+        return [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()]
+
+    assert asyncio.run(run()) == []  # no download left running
+    assert finished == []

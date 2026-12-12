@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
@@ -48,16 +49,23 @@ class Dedup:
         self._seen.pop(key, None)
 
 
+def wants(text: str, kind: str) -> bool:
+    """Cheap pre-filter (no network) so the photo download can start early."""
+    if kind == TRENCH:
+        return "new trending" in text.casefold()
+    return parsing.extract_ca_field(text) is not None
+
+
 async def compose(message_text: str, entities, kind: str, cfg: Config,
                   http: httpx.AsyncClient) -> Outgoing | None:
     text = message_text or ""
     if kind == TRENCH:
         if "new trending" not in text.casefold():
-            log.debug("Skip: not a New Trending alert")
+            log.info("Skip trench message: not a New Trending alert")
             return None
         ca = parsing.extract_ca(text, entities)
         if not ca:
-            log.warning("New Trending alert without a detectable CA")
+            log.warning("Skip trench message: New Trending alert without a detectable CA; text=%r", text[:200])
             return None
         lines = [f"{label}: {url}" for label, url in parsing.source_links(text, entities)]
     else:
@@ -65,7 +73,7 @@ async def compose(message_text: str, entities, kind: str, cfg: Config,
         if not ca:
             log.info("Skip callers message: no 'CA:' field; text=%r", text[:200])
             return None
-        socials = await fetch_token_socials(http, ca)
+        socials = await fetch_token_socials(http, ca, getattr(cfg, "socials_timeout", 3.0) or None)
         lines = [f"{label}: {url}" for label, url in socials.items()]
 
     text = parsing.append_lines(text, lines)
@@ -105,20 +113,35 @@ class Relay:
         log.info("Incoming %s message id=%s media=%s start=%r", kind, message.id,
                  type(message.media).__name__ if message.media else None, text[:80])
 
-        out = await compose(text, message.entities or [], kind, self.cfg, self.http)
+        started = time.monotonic()
+        # Start the photo download now so it runs while we look up socials.
+        photo_task = (asyncio.ensure_future(download_photo(message))
+                      if message.photo and wants(text, kind) else None)
+        out = None
+        try:
+            out = await compose(text, message.entities or [], kind, self.cfg, self.http)
+            if out is None:
+                self.stats["skipped"] += 1
+            elif not self.dedup.check_and_mark(out.ca):
+                self.stats["duplicates"] += 1
+                log.info("Skip duplicate CA %s (seen in last %d min)", out.ca,
+                         self.cfg.dedup_minutes)
+                out = None
+        finally:
+            if out is None and photo_task:
+                photo_task.cancel()  # skipped, duplicate or error: don't keep downloading
         if out is None:
-            self.stats["skipped"] += 1
             return
-        if not self.dedup.check_and_mark(out.ca):
-            self.stats["duplicates"] += 1
-            log.info("Skip duplicate CA %s (seen in last %d min)", out.ca, self.cfg.dedup_minutes)
-            return
+        composed = time.monotonic()
 
         try:
-            photo = await download_photo(message) if message.photo else None
+            photo = await photo_task if photo_task else None
             await self.send(out, photo)
             self.stats["relayed"] += 1
-            log.info("Relayed CA %s", out.ca)
+            age = time.time() - message.date.timestamp() if getattr(message, "date", None) else None
+            log.info("Relayed CA %s in %.2fs (compose %.2fs)%s", out.ca,
+                     time.monotonic() - started, composed - started,
+                     f", %.1fs after source post" % age if age is not None else "")
         except Exception as exc:  # noqa: BLE001
             self.dedup.forget(out.ca)  # allow a later retry of the same token
             self.stats["failed"] += 1
